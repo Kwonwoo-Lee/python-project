@@ -18,6 +18,11 @@ config.py - 설정값 모듈
   ("stop_loss.stop_price must be <= base_price - 0.01" 에러).
   -> min_stop_distance_pct(최소 손절폭 비율)를 추가해서, 진입가 대비
      손절폭이 이 비율보다 좁은 신호는 아예 만들지 않도록 했습니다.
+- (신규) 매매 방법을 하나 더 추가했습니다: 이동평균 크로스 + 눌림목
+  재진입(strategy_ma.py). use_ifvg_po3 / use_ma_cross로 각 전략을
+  독립적으로 켜고 끌 수 있고, 최소 하나는 켜져 있어야 합니다.
+  (참고: "무조건 이기는" 전략은 존재하지 않습니다. 여러 전략을 추가하는 건
+  선택의 폭을 넓히는 것이지 승률을 보장하는 게 아닙니다.)
 """
 import os
 from dataclasses import dataclass, field
@@ -65,6 +70,18 @@ class Settings:
     # 무효가 되는 걸 막기 위한 안전장치입니다.
     min_stop_distance_pct: float = 0.0015
 
+    # ---------------------------------------------------
+    # 매매 방법(전략) 선택 - 여러 개를 동시에 켤 수 있으며,
+    # 켜진 전략 중 하나라도 신호를 내면 진입합니다.
+    # ---------------------------------------------------
+    use_ifvg_po3: bool = True   # IFVG + PO3 스윕 (기존 전략)
+    use_ma_cross: bool = True   # 이동평균 크로스 + 눌림목 재진입 (신규 전략)
+    ma_fast: int = 9
+    ma_slow: int = 21
+
+    # (신규) 백테스트에서 기본으로 불러올 봉 개수
+    backtest_lookback_bars: int = 2000
+
     # 동시에 여러 종목을 스캔할 때 한 번에 걸어두는 최대 포지션 수
     # (계좌 전체가 한 번에 너무 많은 종목에 물리는 걸 방지)
     max_concurrent_positions: int = 5
@@ -93,4 +110,6 @@ class Settings:
             return "체크 주기는 최소 5초 이상이어야 합니다."
         if self.min_stop_distance_pct < 0:
             return "최소 손절폭 비율은 0 이상이어야 합니다."
+        if not self.use_ifvg_po3 and not self.use_ma_cross:
+            return "매매 방법을 최소 1개는 켜야 합니다 (IFVG/PO3 또는 MA크로스)."
         return None

@@ -40,6 +40,7 @@ from alpaca.trading.enums import OrderSide
 from alpaca_client import AlpacaClients
 from config import Settings, is_crypto_symbol
 import strategy
+import strategy_ma
 
 log = logging.getLogger("ifvg_po3")
 
@@ -68,9 +69,9 @@ class TraderEngine:
         if not market_open:
             crypto_symbols = [s for s in settings.symbols if is_crypto_symbol(s)]
             if not crypto_symbols:
-                log.info("장이 열려있지 않습니다. 대기.")
+                log.debug("장이 열려있지 않습니다. 대기.")
                 return
-            log.info("장이 닫혀있지만 암호화폐(%s)는 24시간 거래 가능 - 암호화폐만 처리.",
+            log.debug("장이 닫혀있지만 암호화폐(%s)는 24시간 거래 가능 - 암호화폐만 처리.",
                      ", ".join(crypto_symbols))
 
         if not settings.symbols:
@@ -210,34 +211,69 @@ class TraderEngine:
         self.ensure_symbol_state(symbol)
 
         if symbol in open_positions:
-            log.info("[%s] 이미 포지션 보유 중 - 신규 진입 스킵.", symbol)
+            log.debug("[%s] 이미 포지션 보유 중 - 신규 진입 스킵.", symbol)
             return
 
         if df is None or df.empty or len(df) < settings.swing_lookback + 5:
-            log.info("[%s] 데이터 부족. 대기.", symbol)
+            log.debug("[%s] 데이터 부족. 대기.", symbol)
             return
 
-        signal = strategy.generate_signal(
-            df=df,
-            symbol=symbol,
-            traded_zone_ids=self._traded_zone_ids[symbol],
-            swing_lookback=settings.swing_lookback,
-            rr_min=settings.rr_min,
-            ny_tz=self.ny_tz,
-            killzone_start=settings.killzone_start,
-            killzone_end=settings.killzone_end,
-            htf_trend=htf_trend,
-            use_htf_filter=settings.use_htf_filter,
-            is_crypto=is_crypto,
-            min_stop_distance_pct=settings.min_stop_distance_pct,
-        )
+        signal = None
+        if settings.use_ifvg_po3:
+            signal = strategy.generate_signal(
+                df=df,
+                symbol=symbol,
+                traded_zone_ids=self._traded_zone_ids[symbol],
+                swing_lookback=settings.swing_lookback,
+                rr_min=settings.rr_min,
+                ny_tz=self.ny_tz,
+                killzone_start=settings.killzone_start,
+                killzone_end=settings.killzone_end,
+                htf_trend=htf_trend,
+                use_htf_filter=settings.use_htf_filter,
+                is_crypto=is_crypto,
+                min_stop_distance_pct=settings.min_stop_distance_pct,
+            )
+
+        if signal is None and settings.use_ma_cross:
+            signal = strategy_ma.generate_ma_signal(
+                df=df,
+                symbol=symbol,
+                traded_zone_ids=self._traded_zone_ids[symbol],
+                swing_lookback=settings.swing_lookback,
+                rr_min=settings.rr_min,
+                ny_tz=self.ny_tz,
+                killzone_start=settings.killzone_start,
+                killzone_end=settings.killzone_end,
+                htf_trend=htf_trend,
+                use_htf_filter=settings.use_htf_filter,
+                is_crypto=is_crypto,
+                min_stop_distance_pct=settings.min_stop_distance_pct,
+                ma_fast=settings.ma_fast,
+                ma_slow=settings.ma_slow,
+            )
 
         if signal is None:
             htf_note = f" (HTF 추세: {htf_trend or '불분명'})" if settings.use_htf_filter else ""
-            log.info("[%s] 현재가 %.2f - 킬존/스윙/IFVG/HTF 조건 미충족%s. 대기.", symbol, df.iloc[-1]["close"], htf_note)
+            log.debug("[%s] 현재가 %.2f - 조건 미충족%s. 대기.", symbol, df.iloc[-1]["close"], htf_note)
             return
 
-        log.info("[%s] 신호 감지: %s", symbol, signal)
+        strat_name = "MA크로스" if "_macross_" in signal["zone_id"] else "IFVG/PO3"
+
+        # 암호화폐는 공매도(숏)가 불가능합니다 - 보유한 수량만큼만 매도할 수 있습니다.
+        # 매도 신호인데 실제 보유 수량이 없으면(항상 그럴 수밖에 없음: 이미 포지션이
+        # 있었다면 위에서 진입 자체를 스킵했으므로), 주문을 시도하지 않고 건너뜁니다.
+        if is_crypto and signal["side"] == OrderSide.SELL:
+            held_qty = clients.get_position_qty(symbol)
+            if held_qty <= 0:
+                log.info(
+                    "[%s] 매도 신호(%s)가 나왔지만 암호화폐는 공매도가 불가능하고 보유 수량이 0입니다. "
+                    "이 신호는 건너뜁니다.", symbol, strat_name,
+                )
+                self._traded_zone_ids[symbol].add(signal["zone_id"])
+                return
+
+        log.info("[%s] 신호 감지(%s): %s", symbol, strat_name, signal)
         try:
             order = clients.submit_bracket_order(
                 symbol=symbol,

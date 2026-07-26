@@ -197,6 +197,29 @@ class AlpacaClients:
         wanted = set(symbols)
         return [s for s in symbols if s in tradable_set and s in wanted]
 
+    def validate_tradable_crypto_symbols(self, symbols: List[str]) -> List[str]:
+        """
+        암호화폐 후보 심볼 리스트(예: BTC/USD, ETH/USD 등) 중에서
+        실제로 Alpaca에서 거래 가능(active + tradable)한 것만 걸러서 반환합니다.
+        Alpaca의 암호화폐 자산 symbol은 보통 "BTCUSD"처럼 슬래시 없이 오므로,
+        "BTC/USD" 형태로 정규화해서 비교합니다.
+        """
+        request = GetAssetsRequest(asset_class=AssetClass.CRYPTO, status=AssetStatus.ACTIVE)
+        assets = self.trading_client.get_all_assets(request)
+
+        tradable_set = set()
+        for a in assets:
+            if not a.tradable:
+                continue
+            sym = a.symbol
+            # "BTCUSD" -> "BTC/USD" 형태로 정규화 (이미 슬래시가 있으면 그대로 둠)
+            if "/" not in sym and sym.endswith("USD"):
+                sym = f"{sym[:-3]}/USD"
+            tradable_set.add(sym)
+
+        wanted = set(symbols)
+        return [s for s in symbols if s in tradable_set and s in wanted]
+
     # ---------------- 데이터 (주식) ----------------
     def get_bars_for_symbols(self, symbols: List[str], timeframe, minutes_back: int) -> Dict[str, pd.DataFrame]:
         """

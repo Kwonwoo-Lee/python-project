@@ -21,8 +21,10 @@ gui.py - IFVG + PO3 자동매매 봇 GUI
    자동매매를 시작할 수 있습니다.
 7. (신규) 상위 차트(HTF) 추세 필터 체크박스/드롭다운 -> 켜두면 1시간/4시간/
    일봉 중 고른 타임프레임의 추세와 같은 방향의 신호만 진입을 허용합니다.
-8. (신규) "비트코인 불러오기" 버튼 -> BTC/USD(비트코인)만 종목 목록에
-   추가합니다. 비트코인은 킬존 시간외(24시간)에도 거래 가능합니다.
+8. (신규) "암호화폐 선택..." 버튼 -> 체크박스로 여러 코인(BTC, ETH, LTC 등)
+   중 원하는 것만 골라 종목 목록에 추가합니다. Alpaca에서 실제 거래 가능한
+   코인인지 자동으로 검증합니다. 암호화폐는 킬존 시간외(24시간)에도 거래
+   가능합니다. (주의: "안전한 코인"은 없으며 전부 고위험 자산입니다.)
 9. (신규) 수량(qty)을 float로 변경 -> 암호화폐는 소수 단위 거래 가능.
 10. (신규) 화면 오른쪽에 "계좌 잔고"와 "보유 포지션" 패널을 추가했습니다.
     - 계좌 잔고: 현금 / 포트폴리오 가치 / 매수여력을 USD와 참고용 CAD로 함께 표시
@@ -47,6 +49,7 @@ from alpaca_client import AlpacaClients
 from trader_engine import TraderEngine
 import symbol_universe
 import fx_rate
+import backtest
 
 
 class QueueLogHandler(logging.Handler):
@@ -56,7 +59,7 @@ class QueueLogHandler(logging.Handler):
         self.log_queue = log_queue
 
     def emit(self, record):
-        self.log_queue.put(self.format(record))
+        self.log_queue.put((record.levelno, self.format(record)))
 
 
 class TraderGUI:
@@ -71,7 +74,7 @@ class TraderGUI:
         self.log_queue = queue.Queue()
         self.clients: Optional[AlpacaClients] = None
         self.log = logging.getLogger("ifvg_po3")
-        self.log.setLevel(logging.INFO)
+        self.log.setLevel(logging.DEBUG)
 
         self._build_widgets()
         self._attach_log_handler()  # 딱 한 번만 부착
@@ -120,7 +123,7 @@ class TraderGUI:
         src_frm.grid(row=r, column=1, sticky="w", columnspan=2)
         ttk.Button(src_frm, text="나스닥 대형주 + 지수 ETF 불러오기", command=self.load_default_universe).pack(side="left", padx=(0, 4))
         ttk.Button(src_frm, text="워치리스트 불러오기", command=self.load_watchlist).pack(side="left", padx=(0, 4))
-        ttk.Button(src_frm, text="비트코인 불러오기", command=self.load_bitcoin).pack(side="left")
+        ttk.Button(src_frm, text="암호화폐 선택...", command=self.open_crypto_picker).pack(side="left")
         r += 1
 
         ttk.Label(frm, text="워치리스트 이름 (비워두면 첫 번째 사용)").grid(row=r, column=0, sticky="w")
@@ -153,6 +156,23 @@ class TraderGUI:
         ttk.Entry(frm, textvariable=self.interval_var, width=15).grid(row=r, column=1, sticky="w")
         r += 1
 
+        ttk.Label(frm, text="매매 방법 (여러 개 동시 사용 가능)").grid(row=r, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        r += 1
+
+        self.use_ifvg_po3_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            frm, text="IFVG + PO3 (스윙 스윕 + 반전 FVG)",
+            variable=self.use_ifvg_po3_var,
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+
+        self.use_ma_cross_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            frm, text="이동평균 크로스 + 눌림목 재진입 (신규)",
+            variable=self.use_ma_cross_var,
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+
         self.htf_filter_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             frm, text="상위 차트(HTF) 추세와 같은 방향일 때만 진입",
@@ -177,11 +197,23 @@ class TraderGUI:
         self.stop_btn = ttk.Button(btn_frm, text="■ 정지", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=4)
 
+        self.backtest_btn = ttk.Button(btn_frm, text="📊 백테스트 실행", command=self.run_backtest_clicked)
+        self.backtest_btn.pack(side="left", padx=4)
+
         self.status_var = tk.StringVar(value="상태: 대기 중")
         ttk.Label(parent, textvariable=self.status_var, foreground="blue").pack(anchor="w", padx=8)
 
-        ttk.Label(parent, text="실행 로그").pack(anchor="w", padx=8, pady=(8, 0))
-        self.log_box = scrolledtext.ScrolledText(parent, height=22, state="disabled", wrap="word")
+        log_header = ttk.Frame(parent)
+        log_header.pack(fill="x", padx=8, pady=(8, 0))
+        ttk.Label(log_header, text="실행 로그").pack(side="left")
+        ttk.Label(log_header, text="(신호/진입/청산/에러는 계속 쌓입니다)",
+                  foreground="gray").pack(side="left", padx=(8, 0))
+
+        self.live_status_var = tk.StringVar(value="")
+        ttk.Label(parent, textvariable=self.live_status_var, foreground="gray",
+                  anchor="w").pack(fill="x", padx=8, pady=(2, 0))
+
+        self.log_box = scrolledtext.ScrolledText(parent, height=21, state="disabled", wrap="word")
         self.log_box.pack(fill="both", expand=True, padx=8, pady=4)
 
     # ---------------------------------------------------
@@ -353,7 +385,14 @@ class TraderGUI:
 
     def _drain_log_queue(self):
         while not self.log_queue.empty():
-            line = self.log_queue.get_nowait()
+            levelno, line = self.log_queue.get_nowait()
+
+            if levelno < logging.INFO:
+                # 반복되는 대기/상태 메시지는 기록에 안 남기고, 최신 한 줄만 갱신합니다.
+                self.live_status_var.set(line)
+                continue
+
+            # 신호 감지 / 진입 / 청산 / 경고 / 에러 등은 계속 쌓이고 절대 지워지지 않습니다.
             self.log_box.configure(state="normal")
             self.log_box.insert("end", line + "\n")
             self.log_box.see("end")
@@ -436,22 +475,166 @@ class TraderGUI:
             messagebox.showerror("연결 실패", f"Alpaca 연결/워치리스트 조회에 실패했습니다.\n{e}")
 
     # ---------------------------------------------------
-    # 비트코인 불러오기 (암호화폐 전용)
+    # 암호화폐 선택 (여러 코인 중 원하는 것만 골라 추가)
     # ---------------------------------------------------
-    def load_bitcoin(self):
+    def open_crypto_picker(self):
         """
-        비트코인(BTC/USD)만 종목 목록에 추가합니다.
-        비트코인은 킬존 시간외(24시간)에도 거래 가능하며,
-        Alpaca의 암호화폐 시장에서 거래됩니다.
+        Alpaca에서 거래 가능한 암호화폐 후보 목록을 체크박스로 보여주고,
+        선택한 코인만 종목 목록에 추가합니다.
+
+        ⚠️ "안전한 코인"은 없습니다. 아래 목록은 시가총액이 크고 거래 이력이
+        비교적 오래된 코인들을 모은 것일 뿐, 특정 코인에 대한 투자 추천이
+        아닙니다. 전부 주식 대비 변동성이 매우 큰 고위험 자산입니다.
         """
-        current = self._get_symbols()
-        if BTC_SYMBOL in current:
-            messagebox.showinfo("비트코인", f"{BTC_SYMBOL}이미 종목 목록에 있습니다.")
+        coins = symbol_universe.get_crypto_universe_with_info()  # {symbol: 설명}
+        current = set(self._get_symbols())
+
+        win = tk.Toplevel(self.root)
+        win.title("암호화폐 선택")
+        win.geometry("560x420")
+        win.transient(self.root)
+
+        ttk.Label(
+            win, text="⚠️ \"안전한 코인\"은 없습니다. 전부 주식 대비 변동성이 매우 큰 고위험 자산입니다.\n"
+                      "아래는 투자 추천이 아니라, 시가총액이 크고 거래 이력이 비교적 오래된 코인들을 모은 목록입니다.",
+            foreground="#c0392b", justify="left",
+        ).pack(anchor="w", padx=10, pady=(10, 6))
+
+        list_frame = ttk.Frame(win)
+        list_frame.pack(fill="both", expand=True, padx=10)
+
+        check_vars = {}
+        for symbol, desc in coins.items():
+            var = tk.BooleanVar(value=(symbol in current))
+            check_vars[symbol] = var
+            row = ttk.Frame(list_frame)
+            row.pack(fill="x", pady=2, anchor="w")
+            ttk.Checkbutton(row, variable=var).pack(side="left")
+            ttk.Label(row, text=symbol, width=10, font=("TkDefaultFont", 9, "bold")).pack(side="left")
+            ttk.Label(row, text=desc, foreground="#444444").pack(side="left", padx=(4, 0))
+
+        btn_row = ttk.Frame(win)
+        btn_row.pack(fill="x", padx=10, pady=10)
+
+        def on_confirm():
+            selected = [s for s, v in check_vars.items() if v.get()]
+            win.destroy()
+            self._add_crypto_symbols(selected)
+
+        ttk.Button(btn_row, text="선택 종목 추가", command=on_confirm).pack(side="right")
+        ttk.Button(btn_row, text="취소", command=win.destroy).pack(side="right", padx=(0, 6))
+
+    def _add_crypto_symbols(self, selected: list):
+        if not selected:
             return
-        # 기존 종목을 유지하면서 비트코인 추가
-        new_symbols = current + [BTC_SYMBOL] if current else [BTC_SYMBOL]
+
+        api_key = self.api_key_var.get().strip()
+        secret = self.secret_var.get().strip()
+
+        # 키가 있으면 Alpaca에서 실제로 거래 가능한지 검증하고, 없으면 검증 없이 그대로 추가
+        valid = selected
+        if api_key and secret:
+            try:
+                clients = self._get_preview_clients()
+                if clients:
+                    valid = clients.validate_tradable_crypto_symbols(selected)
+                    invalid = [s for s in selected if s not in valid]
+                    if invalid:
+                        messagebox.showwarning(
+                            "일부 종목 제외",
+                            f"다음 종목은 현재 Alpaca에서 거래 불가하여 제외했습니다:\n{', '.join(invalid)}",
+                        )
+            except Exception as e:
+                self.log.warning("암호화폐 유효성 검증 실패(그냥 추가함): %s", e)
+
+        if not valid:
+            messagebox.showinfo("추가할 종목 없음", "추가할 수 있는 종목이 없습니다.")
+            return
+
+        current = self._get_symbols()
+        new_symbols = current + [s for s in valid if s not in current]
         self._set_symbols(new_symbols)
-        self.log.info("비트코인(%s)을 종목 목록에 추가했습니다. (킬존 시간외 24시간 거래 가능)", BTC_SYMBOL)
+        self.log.info("암호화폐 %d개를 종목 목록에 추가했습니다: %s", len(valid), ", ".join(valid))
+
+    # ---------------------------------------------------
+    # 백테스트
+    # ---------------------------------------------------
+    def run_backtest_clicked(self):
+        api_key = self.api_key_var.get().strip()
+        secret = self.secret_var.get().strip()
+        if not api_key or not secret:
+            messagebox.showwarning("입력 필요", "API Key와 Secret Key를 먼저 입력해주세요.")
+            return
+
+        symbols = self._get_symbols()
+        if not symbols:
+            messagebox.showwarning("종목 필요", "백테스트할 종목을 먼저 종목 목록에 추가해주세요.")
+            return
+
+        try:
+            rr_min = float(self.rr_var.get())
+        except ValueError:
+            messagebox.showwarning("입력 오류", "손익비는 숫자로 입력해주세요.")
+            return
+
+        settings = Settings(api_key=api_key, api_secret=secret)
+        settings.symbols = symbols
+        settings.rr_min = rr_min
+        settings.use_htf_filter = self.htf_filter_var.get()
+        settings.htf_timeframe = self._htf_timeframe_from_choice()
+        settings.use_ifvg_po3 = self.use_ifvg_po3_var.get()
+        settings.use_ma_cross = self.use_ma_cross_var.get()
+
+        error = settings.validate()
+        if error:
+            messagebox.showwarning("입력 확인", error)
+            return
+
+        self.backtest_btn.config(state="disabled", text="⏳ 백테스트 실행 중...")
+        self.log.info("=== 백테스트 시작 (종목 %d개: %s, 봉 %d개) ===",
+                      len(symbols), ", ".join(symbols), settings.backtest_lookback_bars)
+
+        thread = threading.Thread(
+            target=self._backtest_worker, args=(api_key, secret, settings), daemon=True
+        )
+        thread.start()
+
+    def _backtest_worker(self, api_key: str, secret: str, settings: Settings):
+        try:
+            clients = AlpacaClients(api_key, secret)
+            results = backtest.run_backtest(
+                clients, settings, settings.symbols, settings.timeframe, settings.backtest_lookback_bars
+            )
+            report = backtest.format_report(results)
+            self.root.after(0, self._on_backtest_done, report, None)
+        except Exception as e:
+            self.root.after(0, self._on_backtest_done, None, e)
+
+    def _on_backtest_done(self, report: Optional[str], error: Optional[Exception]):
+        self.backtest_btn.config(state="normal", text="📊 백테스트 실행")
+
+        if error is not None:
+            self.log.error("백테스트 실패: %s", error)
+            messagebox.showerror("백테스트 실패", f"백테스트 중 오류가 발생했습니다.\n{error}")
+            return
+
+        self.log.info("백테스트 완료.")
+        self._show_backtest_report(report)
+
+    def _show_backtest_report(self, report: str):
+        win = tk.Toplevel(self.root)
+        win.title("백테스트 결과")
+        win.geometry("640x420")
+
+        ttk.Label(
+            win, text="⚠️ 과거 데이터 기준 참고용 결과입니다. 미래 성과를 보장하지 않습니다.",
+            foreground="#c0392b",
+        ).pack(anchor="w", padx=10, pady=(10, 4))
+
+        box = scrolledtext.ScrolledText(win, wrap="word")
+        box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        box.insert("end", report)
+        box.configure(state="disabled")
 
     # ---------------------------------------------------
     # 시작 / 정지
@@ -477,6 +660,8 @@ class TraderGUI:
 
         settings.use_htf_filter = self.htf_filter_var.get()
         settings.htf_timeframe = self._htf_timeframe_from_choice()
+        settings.use_ifvg_po3 = self.use_ifvg_po3_var.get()
+        settings.use_ma_cross = self.use_ma_cross_var.get()
 
         error = settings.validate()
         if error:
